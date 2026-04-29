@@ -1,0 +1,19 @@
+.venv/
+.idea/
+__pycache__/
+*.py[cod]
+
+# Data and generated artifacts
+data/raw/
+data/processed/
+models/
+reports/
+
+# Local extraction scratch files from the attached assignment
+_docx_extract/
+_assignment_text.b64
+_tz.zip
+
+# Kaggle credentials must never be committed
+kaggle.json
+.kaggle/
