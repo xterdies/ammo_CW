@@ -1,0 +1,2 @@
+model,n_test,rmse,mae,mape
+individual_random_forest,211,17727.20133401259,7629.083027234082,11.018949107150362

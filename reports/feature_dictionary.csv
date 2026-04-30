@@ -1,0 +1,15 @@
+feature,role,description
+selling_price,target,Selling price of a used motorcycle.
+year,time/factor,Motorcycle production year.
+km_driven,factor,Mileage of the motorcycle.
+ex_showroom_price,factor,Original showroom price.
+age_at_dataset_end,engineered_factor,Approximate age from dataset end.
+km_per_year,engineered_factor,Annual mileage. v3.0 NEW.
+price_per_km,engineered_factor,Price per km. v3.0 NEW.
+age_x_log_km,engineered_factor,Interaction age*log(km). v3.0 NEW.
+brand,engineered_factor,Brand extracted from name.
+model_family,engineered_factor,Model family extracted from name.
+seller_type,factor,Seller category.
+owner,factor,Ownership history.
+log_km_driven,engineered_factor,Log-transformed mileage.
+price_to_showroom_ratio,engineered_factor,Price/showroom ratio.

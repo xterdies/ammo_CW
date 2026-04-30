@@ -1,0 +1,6 @@
+topic,assumption
+time_index,Production year used as period proxy for rolling validation.
+forecast_horizons,"Year-based periods: (1, 3, 6, 9, 12, 24)."
+stationarity,ADF test with best transformation selection.
+model_comparison,"All models compared with RMSE, MAE, MAPE by horizon."
+v3_0_bug_fixes,"Fixed: (1) MLP infinity predictions → clamped to [1, MAX_ABS_PREDICTION]; (2) Metrics calculation → filter inf/nan before computation; (3) Prediction clipping → prevent 'exploding' model outputs; (4) Better error handling in regression_metrics; (5) Log transform applied to predictions for MLP/linear models"

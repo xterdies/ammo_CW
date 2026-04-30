@@ -3,11 +3,6 @@
 __pycache__/
 *.py[cod]
 
-# Data and generated artifacts
-data/raw/
-data/processed/
-models/
-reports/
 
 # Local extraction scratch files from the attached assignment
 _docx_extract/

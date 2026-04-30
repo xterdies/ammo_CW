@@ -1,0 +1,12 @@
+requirement,artifact,status
+Kaggle dataset,nehalbirla/motorcycle-dataset,implemented
+Python implementation,src/main.py (v3.0),implemented
+At least 4 ML methods,"Ridge, Elastic Net, KNN, RF, GB, MLP",implemented
+At least 2 econometric methods,"ARIMA, ETS",implemented
+Stationarity analysis,reports/stationarity_tests.csv,implemented
+"Horizons 1,3,6,9,12,24",reports/metrics_by_horizon.csv,implemented
+"RMSE, MAE, MAPE",reports/metrics_by_horizon.csv,implemented
+Rolling-window validation,TimeSeriesSplit + yearly splits,implemented
+Feature importance,reports/feature_importance.csv,implemented
+v3.0: Infinity handling,"Clipping predictions, filtering metrics",implemented
+v3.0: Feature engineering,"km_per_year, price_per_km, age_x_log_km",implemented
