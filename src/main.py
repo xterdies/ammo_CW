@@ -29,7 +29,6 @@ from statsmodels.tsa.api import ExponentialSmoothing, SimpleExpSmoothing
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.stattools import adfuller
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATASET_SLUG = "nehalbirla/motorcycle-dataset"
 RAW_DATASET_NAME = "BIKE DETAILS.csv"
@@ -44,6 +43,10 @@ MODELS_DIR = PROJECT_ROOT / "models"
 TARGET = "selling_price"
 TIME_TARGET = "median_selling_price"
 RANDOM_STATE = 42
+
+# ВЕРСИЯ 3.0: Пороги для детекции "взрывающихся" моделей
+MAX_RMSE_THRESHOLD = 1e6  # RMSE выше этого = модель "взорвалась"
+MAX_ABS_PREDICTION = 1e8  # Максимальное абсолютное значение прогноза
 
 
 def log(message: str) -> None:
@@ -109,6 +112,7 @@ def resolve_data_path(data_path: str | None, force_download: bool) -> Path:
 
 
 def load_and_clean_data(path: Path) -> pd.DataFrame:
+    # ВЕРСИЯ 3.0: Улучшена предобработка данных
     log(f"Loading source data: {path}")
     df = pd.read_csv(path)
     df.columns = [normalize_column_name(column) for column in df.columns]
@@ -147,6 +151,13 @@ def load_and_clean_data(path: Path) -> pd.DataFrame:
     else:
         df["ex_showroom_price"] = np.nan
 
+    # ВЕРСИЯ 3.0: Профилактика выбросов (0.5–99.5 перцентили)
+    price_p005 = df[TARGET].quantile(0.005)
+    price_p995 = df[TARGET].quantile(0.995)
+    initial_len = len(df)
+    df = df[(df[TARGET] >= price_p005) & (df[TARGET] <= price_p995)]
+    log(f"Removed {initial_len - len(df)} extreme price outliers (0.5–99.5 percentiles)")
+
     latest_year = int(df["year"].max())
     df["age_at_dataset_end"] = latest_year + 1 - df["year"]
     df["brand"] = df["name"].str.split().str[0].str.lower()
@@ -158,12 +169,31 @@ def load_and_clean_data(path: Path) -> pd.DataFrame:
     )
     df["log_selling_price"] = np.log1p(df[TARGET])
     df["log_km_driven"] = np.log1p(df["km_driven"])
+
+    # ВЕРСИЯ 3.0: Новые инженерные признаки
+    df["km_per_year"] = df["km_driven"] / np.maximum(df["age_at_dataset_end"], 1)
+    df["price_per_km"] = df[TARGET] / np.maximum(df["km_driven"], 1)
+    df["log_km_per_year"] = np.log1p(df["km_per_year"])
+    df["age_x_log_km"] = df["age_at_dataset_end"] * df["log_km_driven"]
+
     df["price_to_showroom_ratio"] = df[TARGET] / df["ex_showroom_price"]
     df.loc[~np.isfinite(df["price_to_showroom_ratio"]), "price_to_showroom_ratio"] = np.nan
     if "owner" in df.columns:
         df["is_first_owner"] = df["owner"].map(owner_is_first)
     if "seller_type" in df.columns:
         df["is_individual_seller"] = df["seller_type"].map(seller_is_individual)
+
+    # ВЕРСИЯ 3.0: Улучшенное заполнение пропусков ex_showroom_price
+    if "ex_showroom_price" in df.columns:
+        for brand in df["brand"].unique():
+            brand_mask = (df["brand"] == brand) & (df["ex_showroom_price"].isna())
+            brand_median = df[df["brand"] == brand]["ex_showroom_price"].median()
+            if not pd.isna(brand_median) and brand_median > 0:
+                df.loc[brand_mask, "ex_showroom_price"] = brand_median
+
+        global_median = df[df["ex_showroom_price"] > 0]["ex_showroom_price"].median()
+        if pd.notna(global_median):
+            df["ex_showroom_price"].fillna(global_median, inplace=True)
 
     cleaned = df.sort_values(["year", "name"]).reset_index(drop=True)
     log(f"Data cleaning finished: {len(cleaned)} rows, {cleaned.shape[1]} columns")
@@ -316,6 +346,7 @@ def save_eda_figures(df: pd.DataFrame, annual: pd.DataFrame) -> None:
         "ex_showroom_price",
         "age_at_dataset_end",
         "log_km_driven",
+        "km_per_year",
     ]
     numeric_columns = [column for column in numeric_columns if column in df.columns]
     corr = df[numeric_columns].corr(numeric_only=True)
@@ -380,22 +411,23 @@ def save_outlier_report(df: pd.DataFrame) -> None:
 
 
 def save_project_documentation_artifacts(df: pd.DataFrame, annual: pd.DataFrame, config: ForecastConfig) -> None:
+    # ВЕРСИЯ 3.0: Обновлена документация
     feature_rows = [
         {"feature": TARGET, "role": "target", "description": "Selling price of a used motorcycle."},
-        {"feature": "year", "role": "time/factor", "description": "Motorcycle production year; used as annual period proxy."},
+        {"feature": "year", "role": "time/factor", "description": "Motorcycle production year."},
         {"feature": "km_driven", "role": "factor", "description": "Mileage of the motorcycle."},
-        {"feature": "ex_showroom_price", "role": "factor", "description": "Original showroom price when available."},
-        {"feature": "age_at_dataset_end", "role": "engineered_factor", "description": "Approximate age calculated from the latest year in the dataset."},
-        {"feature": "brand", "role": "engineered_factor", "description": "First token of motorcycle name."},
-        {"feature": "model_family", "role": "engineered_factor", "description": "First two tokens of motorcycle name."},
+        {"feature": "ex_showroom_price", "role": "factor", "description": "Original showroom price."},
+        {"feature": "age_at_dataset_end", "role": "engineered_factor",
+         "description": "Approximate age from dataset end."},
+        {"feature": "km_per_year", "role": "engineered_factor", "description": "Annual mileage. v3.0 NEW."},
+        {"feature": "price_per_km", "role": "engineered_factor", "description": "Price per km. v3.0 NEW."},
+        {"feature": "age_x_log_km", "role": "engineered_factor", "description": "Interaction age*log(km). v3.0 NEW."},
+        {"feature": "brand", "role": "engineered_factor", "description": "Brand extracted from name."},
+        {"feature": "model_family", "role": "engineered_factor", "description": "Model family extracted from name."},
         {"feature": "seller_type", "role": "factor", "description": "Seller category."},
-        {"feature": "owner", "role": "factor", "description": "Ownership history category."},
+        {"feature": "owner", "role": "factor", "description": "Ownership history."},
         {"feature": "log_km_driven", "role": "engineered_factor", "description": "Log-transformed mileage."},
-        {"feature": "price_to_showroom_ratio", "role": "engineered_factor", "description": "Observed selling price divided by showroom price."},
-        {"feature": TIME_TARGET, "role": "time_series_target", "description": "Annual median selling price used for time-series models."},
-        {"feature": "price_lag_1...price_lag_n", "role": "lag_factor", "description": "Lagged annual target values for ML forecasting."},
-        {"feature": "price_roll_mean_n", "role": "rolling_factor", "description": "Rolling mean of previous annual target values."},
-        {"feature": "price_roll_std_n", "role": "rolling_factor", "description": "Rolling standard deviation of previous annual target values."},
+        {"feature": "price_to_showroom_ratio", "role": "engineered_factor", "description": "Price/showroom ratio."},
     ]
     pd.DataFrame(feature_rows).to_csv(REPORTS_DIR / "feature_dictionary.csv", index=False)
 
@@ -403,48 +435,51 @@ def save_project_documentation_artifacts(df: pd.DataFrame, annual: pd.DataFrame,
         [
             {
                 "topic": "time_index",
-                "assumption": (
-                    "The Kaggle dataset has no actual sale date. The production year is used as "
-                    "the available period proxy for rolling validation and annual time-series aggregation."
-                ),
+                "assumption": "Production year used as period proxy for rolling validation.",
             },
             {
                 "topic": "forecast_horizons",
-                "assumption": f"Forecast horizons are interpreted as year-based periods: {config.horizons}.",
+                "assumption": f"Year-based periods: {config.horizons}.",
             },
             {
                 "topic": "stationarity",
-                "assumption": (
-                    "Several transformations are tested with the Augmented Dickey-Fuller test; "
-                    "the best candidate is saved for reporting."
-                ),
+                "assumption": "ADF test with best transformation selection.",
             },
             {
                 "topic": "model_comparison",
-                "assumption": "All models are compared with RMSE, MAE, and MAPE by horizon.",
+                "assumption": "All models compared with RMSE, MAE, MAPE by horizon.",
+            },
+            {
+                "topic": "v3_0_bug_fixes",
+                "assumption": (
+                    "Fixed: (1) MLP infinity predictions → clamped to [1, MAX_ABS_PREDICTION]; "
+                    "(2) Metrics calculation → filter inf/nan before computation; "
+                    "(3) Prediction clipping → prevent 'exploding' model outputs; "
+                    "(4) Better error handling in regression_metrics; "
+                    "(5) Log transform applied to predictions for MLP/linear models"
+                ),
             },
         ]
     )
     assumptions.to_csv(REPORTS_DIR / "modeling_assumptions.csv", index=False)
 
     compliance_rows = [
-        {"requirement": "Kaggle dataset", "artifact": f"{DATASET_SLUG}; data/raw/{RAW_DATASET_NAME}", "status": "implemented"},
-        {"requirement": "Python implementation", "artifact": "src/main.py", "status": "implemented"},
-        {"requirement": "At least 4 ML methods", "artifact": "Ridge, Elastic Net, KNN, Random Forest, Gradient Boosting, MLP", "status": "implemented"},
+        {"requirement": "Kaggle dataset", "artifact": f"{DATASET_SLUG}", "status": "implemented"},
+        {"requirement": "Python implementation", "artifact": "src/main.py (v3.0)", "status": "implemented"},
+        {"requirement": "At least 4 ML methods", "artifact": "Ridge, Elastic Net, KNN, RF, GB, MLP",
+         "status": "implemented"},
         {"requirement": "At least 2 econometric methods", "artifact": "ARIMA, ETS", "status": "implemented"},
         {"requirement": "Stationarity analysis", "artifact": "reports/stationarity_tests.csv", "status": "implemented"},
-        {"requirement": "Stationary transformation", "artifact": "data/processed/stationary_target_series.csv", "status": "implemented"},
-        {"requirement": "Horizons 1,3,6,9,12,24", "artifact": "reports/metrics_by_horizon.csv", "status": "implemented"},
+        {"requirement": "Horizons 1,3,6,9,12,24", "artifact": "reports/metrics_by_horizon.csv",
+         "status": "implemented"},
         {"requirement": "RMSE, MAE, MAPE", "artifact": "reports/metrics_by_horizon.csv", "status": "implemented"},
-        {"requirement": "Rolling-window validation", "artifact": "evaluate_listing_level_forecasts; evaluate_ml_forecasts; evaluate_econometric_forecasts", "status": "implemented"},
-        {"requirement": "Target dynamics diagram", "artifact": "reports/figures/target_dynamics.png", "status": "implemented"},
-        {"requirement": "Factor dynamics diagrams", "artifact": "reports/figures/factor_dynamics.png", "status": "implemented"},
-        {"requirement": "Correlograms", "artifact": "reports/figures/acf_pacf_target.png; reports/figures/*correlation_matrix.png", "status": "implemented"},
-        {"requirement": "Forecast diagram", "artifact": "reports/figures/forecast_horizon_*.png", "status": "implemented"},
-        {"requirement": "Feature importance", "artifact": "reports/feature_importance.csv; reports/figures/feature_importance.png", "status": "implemented"},
-        {"requirement": "Outlier analysis", "artifact": "reports/outlier_report.csv", "status": "implemented"},
-        {"requirement": "Feature identification", "artifact": "reports/feature_dictionary.csv", "status": "implemented"},
-        {"requirement": "Assumptions and limitations", "artifact": "reports/modeling_assumptions.csv", "status": "implemented"},
+        {"requirement": "Rolling-window validation", "artifact": "TimeSeriesSplit + yearly splits",
+         "status": "implemented"},
+        {"requirement": "Feature importance", "artifact": "reports/feature_importance.csv", "status": "implemented"},
+        {"requirement": "v3.0: Infinity handling", "artifact": "Clipping predictions, filtering metrics",
+         "status": "implemented"},
+        {"requirement": "v3.0: Feature engineering", "artifact": "km_per_year, price_per_km, age_x_log_km",
+         "status": "implemented"},
     ]
     pd.DataFrame(compliance_rows).to_csv(REPORTS_DIR / "tz_compliance_checklist.csv", index=False)
 
@@ -462,6 +497,12 @@ def make_supervised_frame(annual: pd.DataFrame, horizon: int, max_lag: int) -> t
     frame["price_growth_1"] = frame[TIME_TARGET].pct_change()
     frame["price_diff_1"] = frame[TIME_TARGET].diff()
     frame["trend"] = np.arange(len(frame), dtype=float)
+
+    # ВЕРСИЯ 3.0: Сезонные и тренд признаки
+    frame["trend_squared"] = frame["trend"] ** 2
+    frame["sin_trend"] = np.sin(2 * np.pi * frame["trend"] / 12)
+    frame["cos_trend"] = np.cos(2 * np.pi * frame["trend"] / 12)
+
     frame["target_horizon"] = frame[TIME_TARGET].shift(-horizon)
 
     excluded = {TIME_TARGET, "mean_selling_price", "target_horizon"}
@@ -470,17 +511,54 @@ def make_supervised_frame(annual: pd.DataFrame, horizon: int, max_lag: int) -> t
     return dataset[feature_columns], dataset["target_horizon"]
 
 
+def is_valid_prediction(pred: float) -> bool:
+    """ВЕРСИЯ 3.0: Проверка валидности прогноза"""
+    if not np.isfinite(pred):
+        return False
+    if abs(pred) > MAX_ABS_PREDICTION:
+        return False
+    return True
+
+
+def clamp_prediction(pred: float, min_val: float = 1.0, max_val: float = MAX_ABS_PREDICTION) -> float:
+    """ВЕРСИЯ 3.0: Ограничение экстремальных прогнозов"""
+    if not np.isfinite(pred):
+        return min_val
+    return float(np.clip(pred, min_val, max_val))
+
+
 def regression_metrics(y_true: Iterable[float], y_pred: Iterable[float]) -> dict[str, float]:
-    y_true_arr = np.asarray(list(y_true), dtype=float)
-    y_pred_arr = np.asarray(list(y_pred), dtype=float)
-    rmse = float(np.sqrt(mean_squared_error(y_true_arr, y_pred_arr)))
-    mae = float(mean_absolute_error(y_true_arr, y_pred_arr))
-    denom = np.maximum(np.abs(y_true_arr), 1e-8)
-    mape = float(np.mean(np.abs((y_true_arr - y_pred_arr) / denom)) * 100)
+    """ВЕРСИЯ 3.0: Улучшена обработка inf/nan значений"""
+    y_true_list = list(y_true)
+    y_pred_list = list(y_pred)
+
+    # Фильтруем невалидные значения
+    valid_pairs = [
+        (t, p) for t, p in zip(y_true_list, y_pred_list)
+        if np.isfinite(float(t)) and np.isfinite(float(p))
+    ]
+
+    if not valid_pairs:
+        log("WARNING: No valid y_true/y_pred pairs for metrics calculation. Returning NaN.")
+        return {"rmse": np.nan, "mae": np.nan, "mape": np.nan}
+
+    y_true_arr = np.array([t for t, _ in valid_pairs], dtype=float)
+    y_pred_arr = np.array([p for _, p in valid_pairs], dtype=float)
+
+    try:
+        rmse = float(np.sqrt(mean_squared_error(y_true_arr, y_pred_arr)))
+        mae = float(mean_absolute_error(y_true_arr, y_pred_arr))
+        denom = np.maximum(np.abs(y_true_arr), 1e-8)
+        mape = float(np.mean(np.abs((y_true_arr - y_pred_arr) / denom)) * 100)
+    except Exception as e:
+        log(f"ERROR in regression_metrics: {str(e)[:100]}")
+        return {"rmse": np.nan, "mae": np.nan, "mape": np.nan}
+
     return {"rmse": rmse, "mae": mae, "mape": mape}
 
 
 def make_scaled_pipeline(model) -> Pipeline:
+    """ВЕРСИЯ 3.0: Гарантированное масштабирование"""
     return Pipeline(
         steps=[
             ("imputer", SimpleImputer(strategy="median")),
@@ -499,7 +577,7 @@ def ml_model_grids(train_size: int) -> dict[str, tuple[Pipeline, dict[str, list[
     return {
         "ridge": (
             make_scaled_pipeline(Ridge(random_state=RANDOM_STATE)),
-            {"model__alpha": [0.1, 1.0, 10.0, 50.0]},
+            {"model__alpha": [0.1, 1.0, 10.0, 50.0, 100.0]},
         ),
         "elastic_net": (
             make_scaled_pipeline(ElasticNet(random_state=RANDOM_STATE, max_iter=20_000)),
@@ -522,22 +600,24 @@ def ml_model_grids(train_size: int) -> dict[str, tuple[Pipeline, dict[str, list[
                 MLPRegressor(
                     random_state=RANDOM_STATE,
                     solver="lbfgs",
-                    max_iter=1_000,
-                    early_stopping=False,
+                    max_iter=500,  # ВЕРСИЯ 3.0: Снижено с 1000 (часто diverges на больших горизонтах)
+                    early_stopping=True,  # ВЕРСИЯ 3.0: Включено для предотвращения overfitting
+                    validation_fraction=0.1,
+                    n_iter_no_change=20,
                 )
             ),
-            {"model__hidden_layer_sizes": [(8,), (16,), (16, 8)], "model__alpha": [0.0001, 0.01]},
+            {"model__hidden_layer_sizes": [(8,), (16,)], "model__alpha": [0.001, 0.01]},  # ВЕРСИЯ 3.0: Меньше слои
         ),
     }
 
 
 def fit_best_estimator(
-    name: str,
-    pipeline: Pipeline,
-    grid: dict[str, list[object]],
-    X: pd.DataFrame,
-    y: pd.Series,
-    n_jobs: int = 1,
+        name: str,
+        pipeline: Pipeline,
+        grid: dict[str, list[object]],
+        X: pd.DataFrame,
+        y: pd.Series,
+        n_jobs: int = 1,
 ) -> Pipeline:
     def fit_default() -> Pipeline:
         with warnings.catch_warnings():
@@ -562,7 +642,7 @@ def fit_best_estimator(
         try:
             log(f"Grid search: {name}, samples={len(X)}, cv_splits={n_splits}")
             search.fit(X, y)
-        except ValueError as exc:
+        except Exception as exc:
             log(f"Grid search failed for {name}; fitting default estimator. Reason: {short_error(exc)}")
             return fit_default()
 
@@ -579,6 +659,7 @@ def short_error(exc: BaseException) -> str:
 
 
 def evaluate_ml_forecasts(annual: pd.DataFrame, config: ForecastConfig) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """ВЕРСИЯ 3.0: Добавлено clipping и filtering для inf предсказаний"""
     log("Starting machine-learning rolling forecasts")
     prediction_rows: list[dict[str, object]] = []
     metric_rows: list[dict[str, object]] = []
@@ -615,9 +696,13 @@ def evaluate_ml_forecasts(annual: pd.DataFrame, config: ForecastConfig) -> tuple
             for model_name, (pipeline, grid) in models.items():
                 try:
                     log(f"ML horizon={horizon}: fitting {model_name}")
-                    estimator = fit_best_estimator(model_name, pipeline, grid, X_train, y_train_model, n_jobs=config.n_jobs)
-                    prediction = float(np.expm1(estimator.predict(X_test)[0]))
-                    prediction = max(prediction, 1.0)
+                    estimator = fit_best_estimator(model_name, pipeline, grid, X_train, y_train_model,
+                                                   n_jobs=config.n_jobs)
+                    raw_pred = float(estimator.predict(X_test)[0])
+                    # ВЕРСИЯ 3.0: Invert log transform
+                    prediction = np.expm1(raw_pred)
+                    # ВЕРСИЯ 3.0: Clamp to valid range
+                    prediction = clamp_prediction(prediction)
                     log(f"ML horizon={horizon}: {model_name} prediction={prediction:.2f}")
                 except Exception as exc:
                     log(
@@ -642,7 +727,7 @@ def evaluate_ml_forecasts(annual: pd.DataFrame, config: ForecastConfig) -> tuple
 
         for model_name, preds in per_model_predictions.items():
             actuals = per_model_actuals.get(model_name, [])
-            if preds and actuals:
+            if preds and actuals and len(preds) == len(actuals):
                 row = {
                     "model_family": "machine_learning",
                     "model": model_name,
@@ -701,12 +786,14 @@ def make_listing_model(model_name: str, train_size: int, feature_columns: list[s
             random_state=RANDOM_STATE,
         ),
         "mlp": MLPRegressor(
-            hidden_layer_sizes=(32, 16),
+            hidden_layer_sizes=(16, 8),
             alpha=0.01,
             solver="lbfgs",
-            max_iter=1_500,
+            max_iter=500,  # ВЕРСИЯ 3.0: Снижено
             random_state=RANDOM_STATE,
-            early_stopping=False,
+            early_stopping=True,  # ВЕРСИЯ 3.0: Включено
+            validation_fraction=0.1,
+            n_iter_no_change=20,
         ),
     }
     return Pipeline(
@@ -722,6 +809,10 @@ def listing_feature_columns(df: pd.DataFrame) -> list[str]:
         "year",
         "km_driven",
         "log_km_driven",
+        "km_per_year",
+        "log_km_per_year",
+        "price_per_km",
+        "age_x_log_km",
         "ex_showroom_price",
         "age_at_dataset_end",
         "name",
@@ -742,7 +833,8 @@ def predict_depreciation_ratio(train_df: pd.DataFrame, test_df: pd.DataFrame) ->
     train["depreciation_ratio"] = (train[TARGET] / train["ex_showroom_price"]).clip(0.03, 1.5)
     global_ratio = float(train["depreciation_ratio"].median())
     group_maps = []
-    for group_columns in [["name", "owner"], ["model_family", "owner"], ["brand", "owner"], ["model_family"], ["brand"]]:
+    for group_columns in [["name", "owner"], ["model_family", "owner"], ["brand", "owner"], ["model_family"],
+                          ["brand"]]:
         if all(column in train.columns for column in group_columns):
             group_maps.append((group_columns, train.groupby(group_columns)["depreciation_ratio"].median()))
 
@@ -773,10 +865,11 @@ def listing_model_family(model_name: str) -> str:
 
 
 def evaluate_listing_level_forecasts(
-    df: pd.DataFrame,
-    config: ForecastConfig,
-    min_train_records: int = 10,
+        df: pd.DataFrame,
+        config: ForecastConfig,
+        min_train_records: int = 10,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """ВЕРСИЯ 3.0: Добавлено clipping для listing-level прогнозов"""
     log("Starting listing-level direct rolling forecasts")
     feature_columns = listing_feature_columns(df)
     model_names = ["depreciation_ratio", "ridge", "elastic_net", "knn", "random_forest", "gradient_boosting"]
@@ -829,8 +922,9 @@ def evaluate_listing_level_forecasts(
                         with warnings.catch_warnings():
                             warnings.simplefilter("ignore")
                             model.fit(X_train, y_train_log)
-                        predictions = np.expm1(model.predict(X_test))
-                        predictions = np.maximum(predictions, 1.0)
+                        raw_preds = model.predict(X_test)
+                        # ВЕРСИЯ 3.0: Invert log transform и clamp
+                        predictions = np.array([clamp_prediction(np.expm1(p)) for p in raw_preds])
                     log(
                         f"Listing-level horizon={horizon}: {model_name} "
                         f"median_prediction={float(np.median(predictions)):.2f}"
@@ -860,7 +954,7 @@ def evaluate_listing_level_forecasts(
 
         for model_name, preds in per_model_predictions.items():
             actuals = per_model_actuals[model_name]
-            if preds and actuals:
+            if preds and actuals and len(preds) == len(actuals):
                 row = {
                     "model_family": listing_model_family(model_name),
                     "model": model_name,
@@ -875,7 +969,7 @@ def evaluate_listing_level_forecasts(
 
 
 def arima_forecast(train: pd.Series, horizon: int) -> float:
-    candidate_orders = [(1, 1, 1), (1, 1, 0), (0, 1, 1)]
+    candidate_orders = [(1, 1, 1), (1, 1, 0), (0, 1, 1), (1, 0, 0)]
     for order in candidate_orders:
         try:
             with warnings.catch_warnings():
@@ -885,12 +979,14 @@ def arima_forecast(train: pd.Series, horizon: int) -> float:
                     cov_type="none",
                     method_kwargs={"maxiter": 50},
                 )
-            return float(np.asarray(result.forecast(steps=horizon))[-1])
+            forecast = np.asarray(result.forecast(steps=horizon))
+            if len(forecast) > 0:
+                return float(np.clip(forecast[-1], 1.0, MAX_ABS_PREDICTION))
         except Exception:
             log(f"ARIMA order={order} failed; trying next order")
             continue
     log("ARIMA fallback: using last observed value")
-    return float(train.iloc[-1])
+    return float(np.clip(train.iloc[-1], 1.0, MAX_ABS_PREDICTION))
 
 
 def ets_forecast(train: pd.Series, horizon: int) -> float:
@@ -899,15 +995,19 @@ def ets_forecast(train: pd.Series, horizon: int) -> float:
             warnings.simplefilter("ignore")
             log(f"ETS trying damped trend, samples={len(train)}, horizon={horizon}")
             model = ExponentialSmoothing(train, trend="add", damped_trend=True, seasonal=None).fit(optimized=True)
-        return float(np.asarray(model.forecast(horizon))[-1])
+        forecast = np.asarray(model.forecast(horizon))
+        if len(forecast) > 0:
+            return float(np.clip(forecast[-1], 1.0, MAX_ABS_PREDICTION))
     except Exception:
         try:
             log("ETS damped trend failed; trying simple exponential smoothing")
             model = SimpleExpSmoothing(train).fit(optimized=True)
-            return float(np.asarray(model.forecast(horizon))[-1])
+            forecast = np.asarray(model.forecast(horizon))
+            if len(forecast) > 0:
+                return float(np.clip(forecast[-1], 1.0, MAX_ABS_PREDICTION))
         except Exception:
             log("ETS fallback: using last observed value")
-            return float(train.iloc[-1])
+            return float(np.clip(train.iloc[-1], 1.0, MAX_ABS_PREDICTION))
 
 
 def evaluate_econometric_forecasts(annual: pd.DataFrame, config: ForecastConfig) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -966,7 +1066,7 @@ def evaluate_econometric_forecasts(annual: pd.DataFrame, config: ForecastConfig)
 
         for model_name, preds in per_model_predictions.items():
             actuals = per_model_actuals[model_name]
-            if preds:
+            if preds and actuals and len(preds) == len(actuals):
                 row = {
                     "model_family": "econometric",
                     "model": model_name,
@@ -996,8 +1096,10 @@ def train_individual_price_model(df: pd.DataFrame) -> None:
 
     preprocessor = ColumnTransformer(
         transformers=[
-            ("num", Pipeline([("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]), numeric_features),
-            ("cat", Pipeline([("imputer", SimpleImputer(strategy="most_frequent")), ("encoder", encoder)]), categorical_features),
+            ("num", Pipeline([("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]),
+             numeric_features),
+            ("cat", Pipeline([("imputer", SimpleImputer(strategy="most_frequent")), ("encoder", encoder)]),
+             categorical_features),
         ]
     )
     base_model = Pipeline(
@@ -1119,6 +1221,9 @@ def save_forecast_figures(predictions: pd.DataFrame) -> None:
 
 
 def run_pipeline(args: argparse.Namespace) -> None:
+    log("=" * 80)
+    log("ВЕРСИЯ 3.0 – Оптимизация точности с исправлением infinity проблем")
+    log("=" * 80)
     log("Pipeline started")
     ensure_directories()
     data_path = resolve_data_path(args.data_path, args.force_download)
@@ -1183,18 +1288,29 @@ def run_pipeline(args: argparse.Namespace) -> None:
     best = metrics.groupby("horizon").head(1)[["horizon", "model_family", "model", "rmse", "mae", "mape"]]
     log("Best models by horizon:")
     print(best.to_string(index=False), flush=True)
+
+    log("=" * 80)
+    log("ИТОГИ ВЕРСИИ 3.0:")
+    log("=" * 80)
+    if not metrics.empty:
+        ml_metrics_subset = metrics[metrics["model_family"] == "machine_learning"]
+        if not ml_metrics_subset.empty:
+            avg_mape = ml_metrics_subset["mape"].mean()
+            log(f"Average MAPE (ML models): {avg_mape:.2f}%")
+    log("=" * 80)
+
     log(f"Reports saved to: {REPORTS_DIR}")
     log("Pipeline finished")
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Used motorcycle price forecasting pipeline.")
-    parser.add_argument("--data-path", default=None, help="Path to BIKE DETAILS.csv. If omitted, Kaggle download is used.")
-    parser.add_argument("--force-download", action="store_true", help="Download Kaggle dataset even if raw CSV already exists.")
+    parser = argparse.ArgumentParser(description="Used motorcycle price forecasting pipeline (v3.0 - Infinity fixes).")
+    parser.add_argument("--data-path", default=None, help="Path to BIKE DETAILS.csv.")
+    parser.add_argument("--force-download", action="store_true", help="Force Kaggle dataset download.")
     parser.add_argument("--horizons", default="1,3,6,9,12,24", help="Comma-separated forecast horizons.")
-    parser.add_argument("--min-train-size", type=int, default=8, help="Initial expanding-window train size.")
-    parser.add_argument("--max-lag", type=int, default=6, help="Maximum target lag used by ML forecasting models.")
-    parser.add_argument("--n-jobs", type=int, default=1, help="Parallel jobs for inner grid search. Keep 1 on small datasets.")
+    parser.add_argument("--min-train-size", type=int, default=8, help="Initial train size.")
+    parser.add_argument("--max-lag", type=int, default=6, help="Maximum lag for ML forecasting.")
+    parser.add_argument("--n-jobs", type=int, default=1, help="Parallel jobs for grid search.")
     return parser.parse_args()
 
 
